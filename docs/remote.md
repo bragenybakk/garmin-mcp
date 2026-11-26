@@ -10,7 +10,7 @@ The extension in the [README](../README.md) works in Claude Desktop on the compu
 
 ## How it is protected
 
-- Only Garmin emails listed in `ALLOWED_EMAILS` can sign in. Anyone else is turned away before the server contacts Garmin, and taking an email off the list cuts off that person's access straight away.
+- Only invited people can sign in: Garmin emails listed in `ALLOWED_EMAILS`, or someone who opened an invite link from you. Anyone else is turned away before the server contacts Garmin, and removing someone cuts off their access straight away.
 - The Garmin password is sent to Garmin once to sign in and is never stored. The server keeps each person's Garmin session in a folder of their own, and every Claude token is tied to the person it was issued to ([`remote_auth.py`](../remote_auth.py)).
 - Three wrong passwords for an email lock it for 15 minutes.
 - Only Claude's own redirect addresses (and `localhost`, for Claude Code) can register, so a look-alike site can't collect a sign-in.
@@ -36,12 +36,23 @@ The included [`Dockerfile`](../Dockerfile) and [`fly.toml`](../fly.toml) run it 
 
 ## Inviting or removing someone
 
-Set `ALLOWED_EMAILS` again with the whole new list. Fly restarts the server with it. To also delete a removed person's Garmin session from the server:
+The easiest way is an invite link. Make one on the server and send it to the person:
 
 ```bash
-python -c "import hashlib; print('u_' + hashlib.sha256(b'friend@example.com').hexdigest()[:20])"
-fly ssh console -C "rm -rf /data/users/<the id printed above>"
+fly machine start            # only if the machine is stopped (fly status shows it)
+fly ssh console -C "python remote_auth.py invite friend@example.com"
 ```
+
+It prints a link like `https://<app-name>.fly.dev/invite/...`. The link opens a page with the connector address and a copy button, a link to the connector settings in Claude, and the steps above. Their Garmin email is filled in already. A link works once and lasts 7 days. Leave out the email to let whoever uses the link first sign in.
+
+After the first sign-in the person stays invited, also on other devices, without the link. No restart needed.
+
+```bash
+fly ssh console -C "python remote_auth.py list"                       # people and pending invites
+fly ssh console -C "python remote_auth.py remove friend@example.com"  # ends access, deletes their Garmin session
+```
+
+`ALLOWED_EMAILS` still works as before. Set it again with the whole new list and Fly restarts the server. `remove` deletes the Garmin session of someone listed there too, but they can sign in again until you take them off the list.
 
 ## Upgrading from the single-user version
 
