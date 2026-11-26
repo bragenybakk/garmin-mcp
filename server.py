@@ -30,7 +30,7 @@ from garminconnect import (
 )
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import Icon, ToolAnnotations
 from pydantic import Field
 
 try:  # .env is only used when running from a git checkout; the bundle passes env vars.
@@ -93,6 +93,7 @@ if _remote_config:
         name="Garmin",
         version=__version__,
         instructions=INSTRUCTIONS,
+        icons=[Icon(src=f"{_remote_config.public_url}/icon.png", mime_type="image/png", sizes=["512x512"])],
         auth_server_provider=_oauth,
         auth=_remote_config.auth_settings(),
     )

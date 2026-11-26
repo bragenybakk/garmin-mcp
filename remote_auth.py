@@ -463,10 +463,14 @@ class GarminOAuthProvider:
 # Login page
 # --------------------------------------------------------------------------
 
+ICON_PATH = Path(__file__).with_name("icon.png")
+
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Garmin MCP</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {{ color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --text:#16202b; --muted:#5b6774; --accent:#0f766e; --err:#b42318; }}
   @media (prefers-color-scheme: dark) {{ :root {{ --bg:#0b1520; --card:#132231; --text:#e6edf3; --muted:#9aa7b4; --accent:#2dd4bf; --err:#f97066; }} }}
@@ -495,7 +499,7 @@ PAGE = """<!doctype html>
 <body><main>{body}</main></body></html>"""
 
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
@@ -712,6 +716,25 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
     @server.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
         return JSONResponse({"ok": True})
+
+    # The icon: Claude shows a connector's icon from Google's favicon service for the
+    # server's domain, which reads the home page and /favicon.ico.
+    icon = ICON_PATH.read_bytes() if ICON_PATH.exists() else None
+
+    async def icon_file(request: Request) -> Response:
+        if icon is None:
+            return Response(status_code=404)
+        return Response(icon, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+    for path in ("/icon.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"):
+        server.custom_route(path, methods=["GET"], include_in_schema=False)(icon_file)
+
+    @server.custom_route("/", methods=["GET"], include_in_schema=False)
+    async def home(request: Request) -> Response:
+        return _page(
+            "<h1>Garmin MCP</h1><p>Your Garmin Connect data in Claude, for invited people. "
+            "If you got an invite link, open it to get started.</p>"
+        )
 
 
 # --------------------------------------------------------------------------

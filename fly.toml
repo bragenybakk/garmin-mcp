@@ -8,7 +8,8 @@ primary_region = "arn"
   MCP_TRANSPORT = "http"
   DATA_DIR = "/data"
   PORT = "8080"
-  # PUBLIC_URL defaults to https://<app>.fly.dev. Secrets (fly secrets set):
+  PUBLIC_URL = "https://garmin.bragenybakk.no"
+  # Without PUBLIC_URL it is https://<app>.fly.dev. Secrets (fly secrets set):
   # ALLOWED_EMAILS (Garmin emails that may sign in, comma separated).
 
 [http_service]

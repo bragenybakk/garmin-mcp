@@ -4,7 +4,7 @@ The extension in the [README](../README.md) works in Claude Desktop on the compu
 
 ## For the people you invite
 
-1. In Claude (web or desktop): **Settings → Connectors → Add custom connector**, with the URL `https://<app-name>.fly.dev/mcp`.
+1. In Claude (web or desktop): **Settings → Connectors → Add custom connector**, with the URL `https://<app-name>.fly.dev/mcp` (or `https://<your domain>/mcp`, see below).
 2. Click **Connect** and sign in with your own Garmin email and password, plus the code Garmin sends if it asks for one.
 3. That's it. The connector shows up in the Claude phone apps too, and everyone only sees their own Garmin data.
 
@@ -43,7 +43,7 @@ fly machine start            # only if the machine is stopped (fly status shows 
 fly ssh console -C "python remote_auth.py invite friend@example.com"
 ```
 
-It prints a link like `https://<app-name>.fly.dev/invite/...`. The link opens a page with the connector address and a copy button, a link to the connector settings in Claude, and the steps above. Their Garmin email is filled in already. A link works once and lasts 7 days. Leave out the email to let whoever uses the link first sign in.
+It prints a link like `https://<app-name>.fly.dev/invite/...` (on your own domain if you set one up). The link opens a page with the connector address and a copy button, a link to the connector settings in Claude, and the steps above. Their Garmin email is filled in already. A link works once and lasts 7 days. Leave out the email to let whoever uses the link first sign in.
 
 After the first sign-in the person stays invited, also on other devices, without the link. No restart needed.
 
@@ -53,6 +53,19 @@ fly ssh console -C "python remote_auth.py remove friend@example.com"  # ends acc
 ```
 
 `ALLOWED_EMAILS` still works as before. Set it again with the whole new list and Fly restarts the server. `remove` deletes the Garmin session of someone listed there too, but they can sign in again until you take them off the list.
+
+## Your own domain and icon
+
+Claude shows a custom connector's icon from Google's favicon service for the server's domain. On `fly.dev` that is Fly's icon, so the server's own icon (`icon.png`, served at `/favicon.ico` and on every page) only shows on a domain of your own. That domain also stays the same if you move the server elsewhere.
+
+1. Add certificates for the subdomain the server runs on and for the domain itself (Google reads the icon from the domain's home page):
+   ```bash
+   fly certs add garmin.example.no
+   fly certs add example.no
+   ```
+2. At the registrar, add the A and AAAA records that the commands print, for both names.
+3. Set `PUBLIC_URL = "https://garmin.example.no"` under `[env]` in `fly.toml` and run `fly deploy --ha=false`.
+4. The tokens are tied to the old address, so everyone adds the connector again with the new one.
 
 ## Upgrading from the single-user version
 
