@@ -495,6 +495,8 @@ PAGE = """<!doctype html>
   .copy {{ display:flex; gap:8px; margin-top:8px; }}
   .copy input {{ font:14px ui-monospace, monospace; }}
   .copy button {{ flex:0 0 auto; padding:12px 16px; }}
+  h2 {{ font-size:16px; margin:24px 0 8px; }}
+  .logo {{ display:block; border-radius:12px; margin-bottom:12px; }}
 </style></head>
 <body><main>{body}</main></body></html>"""
 
@@ -524,6 +526,36 @@ document.getElementById('copy').addEventListener('click', async (e) => {
   try { await navigator.clipboard.writeText(field.value); } catch { document.execCommand('copy'); }
   e.target.textContent = 'Copied';
 });"""
+
+
+REPO_URL = "https://github.com/bragenybakk/garmin-mcp"
+
+
+def _home(connector_url: str) -> str:
+    return f"""
+<img class="logo" src="/icon.png" alt="" width="56" height="56">
+<h1>Garmin MCP</h1>
+<p>Lets Claude read your Garmin Connect data: sleep, HRV, training load, activities
+and more. Ask things like "how recovered am I today?" and Claude answers from your own data.
+Read-only, and everyone only sees their own account.</p>
+
+<h2>Invited?</h2>
+<p>There is nothing to sign in to here: you use it from Claude.</p>
+<ol>
+  <li>Copy the connector address:
+    <div class="copy"><input id="url" value="{html.escape(connector_url)}" readonly>
+    <button class="primary" id="copy" type="button">Copy</button></div></li>
+  <li>In Claude, open <a href="{CONNECTORS_URL}" target="_blank" rel="noopener">Settings → Connectors</a>,
+    choose <strong>Add custom connector</strong> and paste the address.</li>
+  <li>Click <strong>Connect</strong> and sign in with your Garmin account.</li>
+</ol>
+<p class="note">Only invited Garmin accounts can sign in. The first time, open your invite link
+in the same browser first.</p>
+
+<h2>How it works</h2>
+<p>An open source <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">MCP</a>
+server in Python. It also runs on your own computer as a Claude Desktop extension, without
+this server. Code and download on <a href="{REPO_URL}" target="_blank" rel="noopener">GitHub</a>.</p>"""
 
 
 def _welcome(connector_url: str, email: str | None) -> str:
@@ -731,10 +763,7 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
 
     @server.custom_route("/", methods=["GET"], include_in_schema=False)
     async def home(request: Request) -> Response:
-        return _page(
-            "<h1>Garmin MCP</h1><p>Your Garmin Connect data in Claude, for invited people. "
-            "If you got an invite link, open it to get started.</p>"
-        )
+        return _page(_home(config.resource_url), script=COPY_SCRIPT)
 
 
 # --------------------------------------------------------------------------
