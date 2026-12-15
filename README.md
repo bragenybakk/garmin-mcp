@@ -38,7 +38,7 @@ I built it so I can ask Claude how to plan the next weeks of training, whether I
 - *"Compare my training load the last 8 weeks. Am I building up too fast?"*
 - *"How did the intervals on Saturday go, lap by lap?"*
 
-Claude can only read your data. It can't change anything in Garmin Connect.
+Claude mostly reads your data. The only things it can change in Garmin Connect are weigh-ins (logging or deleting one) and your heart rate zones, and only when you ask. Claude Desktop asks you before it uses those tools.
 
 <details>
 <summary><strong>All 16 tools</strong></summary>
@@ -60,6 +60,10 @@ Claude can only read your data. It can't change anything in Garmin Connect.
 | `get_performance_metrics` | VO2 max, race predictions, endurance score, hill score, fitness age, lactate threshold |
 | `get_personal_records` | Personal records and the activities they were set in |
 | `get_wellness_trend` | Day-by-day sleep, HRV, resting HR, readiness, body battery, stress, steps, intensity minutes, weight or VO2 max, with stats |
+| `get_heart_rate_zones` | Heart rate zones per sport, with max, resting and threshold heart rate |
+| `add_weigh_in` | **Changes data.** Logs a weigh-in, optionally with body fat, muscle mass and other scale values |
+| `delete_weigh_in` | **Changes data.** Deletes a weigh-in, for example one with a typo |
+| `set_heart_rate_zones` | **Changes data.** Sets the zones, or max/resting/threshold heart rate (the zones follow) |
 | `garmin_submit_mfa_code` | Finishes sign-in when Garmin asks for a verification code |
 
 </details>

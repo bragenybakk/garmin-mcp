@@ -537,7 +537,7 @@ def _home(connector_url: str) -> str:
 <h1>Garmin MCP</h1>
 <p>Lets Claude read your Garmin Connect data: sleep, HRV, training load, activities
 and more. Ask things like "how recovered am I today?" and Claude answers from your own data.
-Read-only, and everyone only sees their own account.</p>
+It only reads, except that Claude can log your weight and change your heart rate zones when you ask. Everyone only sees their own account.</p>
 
 <h2>Invited?</h2>
 <p>There is nothing to sign in to here: you use it from Claude.</p>
@@ -595,7 +595,7 @@ def _buttons(primary_action: str, primary_label: str) -> str:
 def _signin_form(request_id: str, client_name: str, redirect_host: str, email: str = "", error: str | None = None) -> str:
     return f"""
 <h1>Sign in with Garmin</h1>
-<p><strong>{html.escape(client_name)}</strong> wants read-only access to your Garmin Connect data.
+<p><strong>{html.escape(client_name)}</strong> wants access to your Garmin Connect data: reading it, plus logging weigh-ins and changing heart rate zones when you ask.
 Afterwards you are sent back to <strong>{html.escape(redirect_host)}</strong>.</p>
 {_error(error)}
 <form method="post" action="/login">
