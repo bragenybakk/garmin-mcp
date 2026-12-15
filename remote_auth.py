@@ -9,9 +9,11 @@ invited people can share one server, each with their own Garmin account:
   local testing) and anything in EXTRA_REDIRECT_URIS.
 - /authorize sends the browser to a login page where the person signs in with their
   Garmin email and password, plus a verification code if Garmin asks for one. Only
-  emails in ALLOWED_EMAILS are accepted, and that is checked before Garmin is
-  contacted. The Garmin password goes to Garmin once and is never stored; the server
-  keeps only that person's Garmin session tokens, in a folder of their own.
+  invited people are accepted, and that is checked before Garmin is contacted:
+  emails in ALLOWED_EMAILS, or someone who opened an invite link made with
+  `python remote_auth.py invite` (see main() below). The Garmin password goes to
+  Garmin once and is never stored; the server keeps only that person's Garmin
+  session tokens, in a folder of their own.
 - The SDK checks PKCE, the redirect URI and code expiry. Access tokens last one hour
   and refresh tokens 90 days; both are rotated on refresh. Only SHA-256 hashes of
   tokens are stored, in DATA_DIR/oauth.json. Every token records whose it is, and the
@@ -63,6 +65,8 @@ MAX_FAILURES_PER_EMAIL = 3
 MAX_FAILURES_TOTAL = 20
 LOCKOUT_SECONDS = 15 * 60
 MAX_CLIENTS = 50
+INVITE_TTL = 7 * 24 * 60 * 60
+INVITE_COOKIE = "garmin_invite"
 
 CLAUDE_REDIRECT_URIS = {
     "https://claude.ai/api/mcp/auth_callback",
@@ -115,8 +119,6 @@ class RemoteConfig:
         if not public_url:
             raise SystemExit("PUBLIC_URL must be set to the server's public https URL.")
         allowed = {normalize_email(e) for e in (os.getenv("ALLOWED_EMAILS") or "").split(",") if e.strip()}
-        if not allowed:
-            log.warning("ALLOWED_EMAILS is empty: nobody can sign in until it lists some Garmin emails.")
         extra = {u.strip() for u in (os.getenv("EXTRA_REDIRECT_URIS") or "").split(",") if u.strip()}
         data_dir = Path(os.getenv("DATA_DIR") or "data").expanduser()
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -135,9 +137,65 @@ class RemoteConfig:
         """The folder with this person's Garmin session."""
         if subject == LEGACY_OWNER:
             return legacy_dir
+        return str(self.user_dir(subject) / "garminconnect")
+
+    def user_dir(self, subject: str) -> Path:
         if not re.fullmatch(r"u_[0-9a-f]{20}", subject):
             raise ValueError("Unknown user.")
-        return str(self.data_dir / "users" / subject / "garminconnect")
+        return self.data_dir / "users" / subject
+
+    # -- invites -------------------------------------------------------------
+    # One file per pending invite, named by the hash of its token. The command line
+    # (main() below) only creates and deletes these files, and the running server is
+    # the only writer of oauth.json, so the two never overwrite each other.
+
+    @property
+    def invites_dir(self) -> Path:
+        return self.data_dir / "invites"
+
+    def _invite_path(self, token: str) -> Path:
+        return self.invites_dir / f"{_hash(token)}.json"
+
+    def create_invite(self, email: str | None) -> str:
+        token = secrets.token_urlsafe(24)
+        self.invites_dir.mkdir(parents=True, exist_ok=True)
+        path = self._invite_path(token)
+        record = {"email": normalize_email(email) if email else None,
+                  "created": int(time.time()), "expires_at": int(time.time()) + INVITE_TTL}
+        path.write_text(json.dumps(record))
+        os.chmod(path, 0o600)
+        return token
+
+    def invite_url(self, token: str) -> str:
+        return f"{self.public_url}/invite/{token}"
+
+    def read_invite(self, token: str | None) -> dict | None:
+        """The pending invite for this token, or None if there is none or it has expired."""
+        if not token or not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token):
+            return None
+        path = self._invite_path(token)
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if record.get("expires_at", 0) < time.time():
+            path.unlink(missing_ok=True)
+            return None
+        return record
+
+    def use_invite(self, token: str) -> None:
+        self._invite_path(token).unlink(missing_ok=True)
+
+    def pending_invites(self) -> list[tuple[Path, dict]]:
+        out = []
+        for path in sorted(self.invites_dir.glob("*.json")):
+            try:
+                record = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if record.get("expires_at", 0) >= time.time():
+                out.append((path, record))
+        return out
 
 
 def seed_garmin_tokens(token_dir: Path) -> None:
@@ -198,6 +256,7 @@ class _LoginRequest:
     client_id: str
     params: AuthorizationParams
     # Set while waiting for a Garmin verification code:
+    invite_token: str | None = None
     email: str | None = None
     garmin: Any = None
     mfa_state: Any = None
@@ -265,7 +324,7 @@ class GarminOAuthProvider:
     def record_failure(self, email: str) -> None:
         self.failures.setdefault(email, []).append(time.time())
 
-    def signed_in(self, email: str) -> str:
+    def signed_in(self, email: str, invited: bool = False) -> str:
         """Record a successful Garmin sign-in and return the person's user id."""
         subject = user_id(email)
         self.failures.pop(email, None)
@@ -273,6 +332,8 @@ class GarminOAuthProvider:
         with self.store.lock:
             user = self.store.data["users"].setdefault(subject, {"email": email, "first_sign_in": now})
             user["last_sign_in"] = now
+            if invited:
+                user["invited"] = True
             self.store.save()
         self.on_new_session(subject)
         return subject
@@ -329,12 +390,21 @@ class GarminOAuthProvider:
             scope=" ".join(scopes) or None,
         )
 
+    def email_allowed(self, email: str) -> bool:
+        """Listed in ALLOWED_EMAILS, or joined earlier with an invite link and not removed since."""
+        if email in self.config.allowed_emails:
+            return True
+        subject = user_id(email)
+        user = self.store.data["users"].get(subject)
+        # `remote_auth.py remove` deletes the person's folder, which ends their access.
+        return bool(user and user.get("invited")) and self.config.user_dir(subject).is_dir()
+
     def subject_allowed(self, subject: str) -> bool:
-        """Still invited? Taking an email off ALLOWED_EMAILS cuts off its existing tokens too."""
+        """Still invited? Removing someone cuts off their existing tokens too."""
         if subject == LEGACY_OWNER:
             return True
         user = self.store.data["users"].get(subject)
-        return bool(user) and user.get("email") in self.config.allowed_emails
+        return bool(user) and self.email_allowed(user.get("email", ""))
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         record = self.store.data["refresh"].get(_hash(refresh_token))
@@ -393,10 +463,14 @@ class GarminOAuthProvider:
 # Login page
 # --------------------------------------------------------------------------
 
+ICON_PATH = Path(__file__).with_name("icon.png")
+
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Garmin MCP</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {{ color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --text:#16202b; --muted:#5b6774; --accent:#0f766e; --err:#b42318; }}
   @media (prefers-color-scheme: dark) {{ :root {{ --bg:#0b1520; --card:#132231; --text:#e6edf3; --muted:#9aa7b4; --accent:#2dd4bf; --err:#f97066; }} }}
@@ -415,19 +489,90 @@ PAGE = """<!doctype html>
   .secondary {{ background:transparent; color:var(--muted); border:1px solid color-mix(in srgb, var(--muted) 40%, transparent); }}
   .error {{ color:var(--err); font-weight:600; }}
   .note {{ font-size:14px; margin-top:16px; margin-bottom:0; }}
+  ol {{ padding-left:20px; margin:0; }}
+  li {{ margin:0 0 16px; }}
+  a {{ color:var(--accent); }}
+  .copy {{ display:flex; gap:8px; margin-top:8px; }}
+  .copy input {{ font:14px ui-monospace, monospace; }}
+  .copy button {{ flex:0 0 auto; padding:12px 16px; }}
+  h2 {{ font-size:16px; margin:24px 0 8px; }}
+  .logo {{ display:block; border-radius:12px; margin-bottom:12px; }}
 </style></head>
 <body><main>{body}</main></body></html>"""
 
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
 
 
-def _page(body: str, status: int = 200) -> HTMLResponse:
-    return HTMLResponse(PAGE.format(body=body), status_code=status, headers=SECURITY_HEADERS)
+def _page(body: str, status: int = 200, script: str | None = None) -> HTMLResponse:
+    headers = dict(SECURITY_HEADERS)
+    if script:
+        nonce = secrets.token_urlsafe(16)
+        headers["Content-Security-Policy"] += f"; script-src 'nonce-{nonce}'"
+        body += f'<script nonce="{nonce}">{script}</script>'
+    return HTMLResponse(PAGE.format(body=body), status_code=status, headers=headers)
+
+
+CONNECTORS_URL = "https://claude.ai/settings/connectors"
+
+COPY_SCRIPT = """
+document.getElementById('copy').addEventListener('click', async (e) => {
+  const field = document.getElementById('url');
+  field.select();
+  try { await navigator.clipboard.writeText(field.value); } catch { document.execCommand('copy'); }
+  e.target.textContent = 'Copied';
+});"""
+
+
+REPO_URL = "https://github.com/bragenybakk/garmin-mcp"
+
+
+def _home(connector_url: str) -> str:
+    return f"""
+<img class="logo" src="/icon.png" alt="" width="56" height="56">
+<h1>Garmin MCP</h1>
+<p>Lets Claude read your Garmin Connect data: sleep, HRV, training load, activities
+and more. Ask things like "how recovered am I today?" and Claude answers from your own data.
+It only reads, except that Claude can log your weight and change your heart rate zones when you ask. Everyone only sees their own account.</p>
+
+<h2>Invited?</h2>
+<p>There is nothing to sign in to here: you use it from Claude.</p>
+<ol>
+  <li>Copy the connector address:
+    <div class="copy"><input id="url" value="{html.escape(connector_url)}" readonly>
+    <button class="primary" id="copy" type="button">Copy</button></div></li>
+  <li>In Claude, open <a href="{CONNECTORS_URL}" target="_blank" rel="noopener">Settings → Connectors</a>,
+    choose <strong>Add custom connector</strong> and paste the address.</li>
+  <li>Click <strong>Connect</strong> and sign in with your Garmin account.</li>
+</ol>
+<p class="note">Only invited Garmin accounts can sign in. The first time, open your invite link
+in the same browser first.</p>
+
+<h2>How it works</h2>
+<p>An open source <a href="https://modelcontextprotocol.io" target="_blank" rel="noopener">MCP</a>
+server in Python. It also runs on your own computer as a Claude Desktop extension, without
+this server. Code and download on <a href="{REPO_URL}" target="_blank" rel="noopener">GitHub</a>.</p>"""
+
+
+def _welcome(connector_url: str, email: str | None) -> str:
+    who = f" as <strong>{html.escape(email)}</strong>" if email else ""
+    return f"""
+<h1>You're invited</h1>
+<p>Three steps to use your own Garmin data in Claude.</p>
+<ol>
+  <li>Copy the connector address:
+    <div class="copy"><input id="url" value="{html.escape(connector_url)}" readonly>
+    <button class="primary" id="copy" type="button">Copy</button></div></li>
+  <li>In Claude, open <a href="{CONNECTORS_URL}" target="_blank" rel="noopener">Settings → Connectors</a>,
+    choose <strong>Add custom connector</strong>, give it a name like Garmin and paste the address.</li>
+  <li>Click <strong>Connect</strong> and sign in to Garmin{who}. Garmin may send you a code by email or SMS.</li>
+</ol>
+<p class="note">Do step 3 in this browser: the invite is remembered here. If Claude opens another
+browser, open this invite link there too. After that it works in the Claude apps on your phone too.</p>"""
 
 
 def _message(title: str, text: str, status: int) -> HTMLResponse:
@@ -450,7 +595,7 @@ def _buttons(primary_action: str, primary_label: str) -> str:
 def _signin_form(request_id: str, client_name: str, redirect_host: str, email: str = "", error: str | None = None) -> str:
     return f"""
 <h1>Sign in with Garmin</h1>
-<p><strong>{html.escape(client_name)}</strong> wants read-only access to your Garmin Connect data.
+<p><strong>{html.escape(client_name)}</strong> wants access to your Garmin Connect data: reading it, plus logging weigh-ins and changing heart rate zones when you ask.
 Afterwards you are sent back to <strong>{html.escape(redirect_host)}</strong>.</p>
 {_error(error)}
 <form method="post" action="/login">
@@ -493,9 +638,14 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
         token_dir = config.token_dir(subject, legacy_dir="")
         Path(token_dir).mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(api.client.dump, token_dir)
-        provider.signed_in(email)
-        log.warning("%s signed in with Garmin.", mask_email(email))
-        return RedirectResponse(provider.issue_code(request_id, subject), status_code=302, headers=SECURITY_HEADERS)
+        invited = login_request.invite_token is not None
+        provider.signed_in(email, invited=invited)
+        log.warning("%s signed in with Garmin%s.", mask_email(email), " using an invite" if invited else "")
+        response = RedirectResponse(provider.issue_code(request_id, subject), status_code=302, headers=SECURITY_HEADERS)
+        if invited:
+            config.use_invite(login_request.invite_token)  # single use
+            response.delete_cookie(INVITE_COOKIE, path="/login")
+        return response
 
     def garmin_unavailable(e: Exception) -> Response:
         if isinstance(e, GarminConnectTooManyRequestsError):
@@ -513,11 +663,14 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
         client = await provider.get_client(login_request.client_id)
         client_name = (client.client_name if client else None) or "An MCP client"
         redirect_host = urlparse(str(login_request.params.redirect_uri)).hostname or "the app"
+        # Set by an invite link opened earlier in this browser.
+        invite_token = request.cookies.get(INVITE_COOKIE)
+        invite = config.read_invite(invite_token)
 
         if form is None:
             if login_request.garmin is not None:
                 return _page(_mfa_form(request_id))
-            return _page(_signin_form(request_id, client_name, redirect_host))
+            return _page(_signin_form(request_id, client_name, redirect_host, (invite or {}).get("email") or ""))
 
         action = form.get("action")
         if action == "deny":
@@ -550,12 +703,15 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
         password = str(form.get("password", ""))
         if not email or not password:
             return _page(_signin_form(request_id, client_name, redirect_host, email, "Enter your Garmin email and password."), 400)
-        if email not in config.allowed_emails:
-            log.warning("Sign-in refused for %s: not on ALLOWED_EMAILS.", mask_email(email))
-            return _page(_signin_form(
-                request_id, client_name, redirect_host, email,
-                "This Garmin account is not invited to this server. Ask the person who runs it to add your email.",
-            ), 403)
+        invite_fits = invite is not None and invite.get("email") in (None, email)
+        if not invite_fits and not provider.email_allowed(email):
+            log.warning("Sign-in refused for %s: not invited.", mask_email(email))
+            if invite is not None:
+                error = f"This invite is for {invite['email']}. Sign in with that Garmin account."
+            else:
+                error = ("This Garmin account is not invited to this server. If you have an invite link, "
+                         "open it in this browser and connect again from Claude.")
+            return _page(_signin_form(request_id, client_name, redirect_host, email, error), 403)
         if provider.locked_out(email):
             return _message("Too many attempts", "Wait 15 minutes and try again.", 429)
         try:
@@ -568,12 +724,108 @@ def add_routes(server, provider: GarminOAuthProvider) -> None:
             ), 401)
         except Exception as e:
             return garmin_unavailable(e)
+        if invite_fits:
+            login_request.invite_token = invite_token
         if status == "needs_mfa":
             login_request.email, login_request.garmin, login_request.mfa_state = email, api, state
             login_request.expires_at = time.time() + LOGIN_TTL
             return _page(_mfa_form(request_id))
         return await finish(request_id, login_request, email, api)
 
+    @server.custom_route("/invite/{token}", methods=["GET"], include_in_schema=False)
+    async def invite(request: Request) -> Response:
+        token = request.path_params["token"]
+        record = config.read_invite(token)
+        if record is None:
+            return _message("This invite has expired", "It was already used or is too old. Ask for a new link.", 404)
+        response = _page(_welcome(config.resource_url, record.get("email")), script=COPY_SCRIPT)
+        response.set_cookie(
+            INVITE_COOKIE, token, max_age=max(0, int(record["expires_at"] - time.time())), path="/login",
+            secure=config.public_url.startswith("https://"), httponly=True, samesite="lax",
+        )
+        return response
+
     @server.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
         return JSONResponse({"ok": True})
+
+    # The icon: Claude shows a connector's icon from Google's favicon service for the
+    # server's domain, which reads the home page and /favicon.ico.
+    icon = ICON_PATH.read_bytes() if ICON_PATH.exists() else None
+
+    async def icon_file(request: Request) -> Response:
+        if icon is None:
+            return Response(status_code=404)
+        return Response(icon, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+    for path in ("/icon.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"):
+        server.custom_route(path, methods=["GET"], include_in_schema=False)(icon_file)
+
+    @server.custom_route("/", methods=["GET"], include_in_schema=False)
+    async def home(request: Request) -> Response:
+        return _page(_home(config.resource_url), script=COPY_SCRIPT)
+
+
+# --------------------------------------------------------------------------
+# Command line, run on the server (on Fly: fly ssh console -C "python remote_auth.py ...")
+# --------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+    import shutil
+
+    parser = argparse.ArgumentParser(prog="remote_auth.py", description="Invite or remove people.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("invite", help="make a single-use invite link, valid for 7 days")
+    p.add_argument("email", nargs="?", help="the person's Garmin email (leave out: whoever uses the link first)")
+    sub.add_parser("list", help="show people and pending invites")
+    p = sub.add_parser("remove", help="end someone's access and delete their Garmin session")
+    p.add_argument("email")
+    args = parser.parse_args(argv)
+    config = RemoteConfig.from_env()
+
+    if args.command == "invite":
+        print(config.invite_url(config.create_invite(args.email)))
+        return
+
+    store_path = config.data_dir / "oauth.json"
+    users = json.loads(store_path.read_text()).get("users", {}) if store_path.exists() else {}
+
+    if args.command == "list":
+        def when(t): return time.strftime("%Y-%m-%d", time.localtime(t)) if t else "-"
+        print("People:")
+        for subject, user in users.items():
+            email = user.get("email", "?")
+            if email in config.allowed_emails:
+                how = "ALLOWED_EMAILS"
+            elif user.get("invited") and config.user_dir(subject).is_dir():
+                how = "invite"
+            else:
+                how = "removed"
+            print(f"  {email:40} {how:15} last sign-in {when(user.get('last_sign_in'))}")
+        for email in sorted(config.allowed_emails - {u.get("email") for u in users.values()}):
+            print(f"  {email:40} {'ALLOWED_EMAILS':15} never signed in")
+        print("Pending invites:")
+        for _, record in config.pending_invites():
+            print(f"  {record.get('email') or '(anyone with the link)':40} expires {when(record['expires_at'])}")
+        return
+
+    if args.command == "remove":
+        email = normalize_email(args.email)
+        folder = config.user_dir(user_id(email))
+        if folder.exists():
+            shutil.rmtree(folder)
+            print(f"Removed {email}: their Garmin session is deleted and their Claude connection stops working.")
+        else:
+            print(f"No Garmin session stored for {email}.")
+        for path, record in config.pending_invites():
+            if record.get("email") == email:
+                path.unlink(missing_ok=True)
+                print("Deleted a pending invite for them.")
+        if email in config.allowed_emails:
+            print("They are still in ALLOWED_EMAILS, so they can sign in again until you take them out of it.")
+
+
+if __name__ == "__main__":
+    main()

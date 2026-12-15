@@ -3,9 +3,9 @@
   "manifest_version": "0.4",
   "name": "garmin-mcp",
   "display_name": "Garmin Connect",
-  "version": "0.2.0",
-  "description": "Read-only access to your own Garmin Connect data: sleep, HRV, recovery, activities, training load and performance.",
-  "long_description": "Talk to Claude about your training and recovery with your real Garmin data behind it.\n\n- **Recovery:** sleep, overnight HRV against your baseline, training readiness, resting heart rate, body battery and stress, in one call.\n- **Training:** recent activities, laps and heart rate zones, weekly load and intensity, training status and load balance, planned workouts.\n- **Performance:** VO2 max, race predictions, endurance and hill score, fitness age, lactate threshold and personal records.\n- **Trends:** day-by-day sleep, HRV, resting HR, readiness, body battery, stress, steps, intensity minutes, weight or VO2 max over up to 90 days.\n\nEverything is read-only. Your email and password are kept in your system keychain and are only used when there is no saved Garmin session. The session tokens are stored in `~/.garminconnect`. If your account uses two-step verification, Claude asks you for the code the first time.",
+  "version": "0.3.0",
+  "description": "Your own Garmin Connect data: sleep, HRV, recovery, activities, training load and performance. Can also log weigh-ins and set heart rate zones.",
+  "long_description": "Talk to Claude about your training and recovery with your real Garmin data behind it.\n\n- **Recovery:** sleep, overnight HRV against your baseline, training readiness, resting heart rate, body battery and stress, in one call.\n- **Training:** recent activities, laps and heart rate zones, weekly load and intensity, training status and load balance, planned workouts.\n- **Performance:** VO2 max, race predictions, endurance and hill score, fitness age, lactate threshold and personal records.\n- **Trends:** day-by-day sleep, HRV, resting HR, readiness, body battery, stress, steps, intensity minutes, weight or VO2 max over up to 90 days.\n- **Logging:** add or delete a weigh-in (with body composition if you have it) and change your heart rate zones. Nothing else is ever changed.\n\nYour email and password are kept in your system keychain and are only used when there is no saved Garmin session. The session tokens are stored in `~/.garminconnect`. If your account uses two-step verification, Claude asks you for the code the first time.",
   "author": {
     "name": "Brage Nybakk",
     "url": "https://github.com/bragenybakk"
@@ -61,6 +61,10 @@
     { "name": "get_performance_metrics", "description": "VO2 max, race predictions, endurance and hill score, fitness age, lactate threshold." },
     { "name": "get_personal_records", "description": "Personal records and the activities they were set in." },
     { "name": "get_wellness_trend", "description": "Day-by-day values of one metric over up to 90 days, with stats." },
+    { "name": "get_heart_rate_zones", "description": "Heart rate zones per sport with max, resting and threshold heart rate." },
+    { "name": "add_weigh_in", "description": "Log a weigh-in, optionally with body composition." },
+    { "name": "delete_weigh_in", "description": "Delete a weigh-in." },
+    { "name": "set_heart_rate_zones", "description": "Change heart rate zones or max/resting/threshold heart rate." },
     { "name": "garmin_submit_mfa_code", "description": "Finish signing in with a Garmin verification code." }
   ],
   "compatibility": {

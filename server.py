@@ -1,8 +1,8 @@
 """Garmin MCP server.
 
-Gives Claude (or any other MCP client) read-only access to your own Garmin
-Connect data: sleep, HRV, recovery, activities, training load and performance
-metrics.
+Gives Claude (or any other MCP client) access to your own Garmin Connect data:
+sleep, HRV, recovery, activities, training load and performance metrics. Almost
+everything is read-only; the only writes are weigh-ins and heart rate zones.
 
 Sign-in uses python-garminconnect. Tokens are saved in GARMIN_TOKEN_DIR
 (default ~/.garminconnect) and refreshed automatically, so the password is only
@@ -30,7 +30,7 @@ from garminconnect import (
 )
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import Icon, ToolAnnotations
 from pydantic import Field
 
 try:  # .env is only used when running from a git checkout; the bundle passes env vars.
@@ -40,7 +40,7 @@ except ImportError:
 else:
     load_dotenv(Path(__file__).with_name(".env"))
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 log = logging.getLogger("garmin-mcp")
 
@@ -71,8 +71,10 @@ if _remote_config:
 MAX_RESULT_CHARS = 90_000
 
 INSTRUCTIONS = """\
-Read-only access to the user's own Garmin Connect data. Dates are YYYY-MM-DD in
-the user's local time; leave a date out to mean today.
+Access to the user's own Garmin Connect data. Dates are YYYY-MM-DD in the
+user's local time; leave a date out to mean today. Everything is read-only except
+logging weigh-ins (add_weigh_in, delete_weigh_in) and changing heart rate zones
+(set_heart_rate_zones): only use those when the user asks to change their data.
 
 Good starting points:
 - get_recovery_snapshot: "how recovered am I", "should I train hard today".
@@ -93,6 +95,7 @@ if _remote_config:
         name="Garmin",
         version=__version__,
         instructions=INSTRUCTIONS,
+        icons=[Icon(src=f"{_remote_config.public_url}/icon.png", mime_type="image/png", sizes=["512x512"])],
         auth_server_provider=_oauth,
         auth=_remote_config.auth_settings(),
     )
@@ -102,6 +105,12 @@ else:
 
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
+ADDS_DATA = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+)
+CHANGES_DATA = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
 )
 
 # --------------------------------------------------------------------------
@@ -411,8 +420,9 @@ def _limit_size(result: Any) -> Any:
     }
 
 
-def garmin_tool(title: str):
-    """Register a read-only Garmin tool with friendly errors and a size cap."""
+def garmin_tool(title: str, annotations: ToolAnnotations = READ_ONLY):
+    """Register a Garmin tool (read-only unless annotations say otherwise) with
+    friendly errors and a size cap."""
 
     def decorator(fn):
         @functools.wraps(fn)
@@ -434,7 +444,7 @@ def garmin_tool(title: str):
                 raise ToolError(str(e)) from e
             return _limit_size(result)
 
-        return mcp.tool(title=title, annotations=READ_ONLY)(wrapper)
+        return mcp.tool(title=title, annotations=annotations)(wrapper)
 
     return decorator
 
@@ -1243,7 +1253,8 @@ def _trend_rows(api: Garmin, metric: str, start: str, end: str) -> list[dict]:
     if metric == "weight":
         rows = (api.get_body_composition(start, end) or {}).get("dateWeightList") or []
         return [
-            _clean({"date": w.get("calendarDate"), "weight_kg": _r(w["weight"] / 1000, 2) if _num(w.get("weight")) else None,
+            _clean({"date": w.get("calendarDate"), "weigh_in_id": w.get("samplePk"),
+                    "weight_kg": _r(w["weight"] / 1000, 2) if _num(w.get("weight")) else None,
                     "bmi": _r(w.get("bmi")), "body_fat_pct": _r(w.get("bodyFat")),
                     "muscle_mass_kg": _r(w["muscleMass"] / 1000, 1) if _num(w.get("muscleMass")) else None,
                     "source": w.get("sourceType")})
@@ -1286,6 +1297,232 @@ def get_wellness_trend(
             "days_with_data": len(values),
         }
     return _clean({"metric": metric, "start": start.isoformat(), "end": end.isoformat(), "stats": stats, "days": rows})
+
+
+# --------------------------------------------------------------------------
+# Writing: weigh-ins and heart rate zones (the only tools that change data)
+# --------------------------------------------------------------------------
+
+def _weigh_in(w: dict) -> dict:
+    def kg(grams: Any) -> float | None:
+        return _r(grams / 1000, 2) if _num(grams) else None
+
+    return _clean({
+        "weigh_in_id": w.get("samplePk"),
+        "time": _local_ms(w.get("date")),
+        "weight_kg": kg(w.get("weight")),
+        "bmi": _r(w.get("bmi")),
+        "body_fat_pct": _r(w.get("bodyFat")),
+        "body_water_pct": _r(w.get("bodyWater")),
+        "muscle_mass_kg": kg(w.get("muscleMass")),
+        "bone_mass_kg": kg(w.get("boneMass")),
+        "visceral_fat": w.get("visceralFat"),
+        "metabolic_age": w.get("metabolicAge"),
+        "source": w.get("sourceType"),
+    })
+
+
+def _day_weigh_ins(api: Garmin, day: str) -> list[dict]:
+    return [_weigh_in(w) for w in (api.get_daily_weigh_ins(day) or {}).get("dateWeightList") or []]
+
+
+def _weigh_in_time(api: Garmin, date_str: str | None, time_str: str | None) -> datetime:
+    now = api.now()
+    day = now.date() if not (date_str or "").strip() else _parse_day(date_str)
+    if (time_str or "").strip():
+        try:
+            t = datetime.strptime(time_str.strip(), "%H:%M").time()
+        except ValueError:
+            raise ValueError(f"time must look like 07:30, got {time_str!r}") from None
+        when = datetime.combine(day, t, tzinfo=now.tzinfo)
+    elif day == now.date():
+        when = now
+    else:
+        when = datetime.combine(day, datetime.min.time().replace(hour=8), tzinfo=now.tzinfo)
+    if when > now + timedelta(minutes=5):
+        raise ValueError("A weigh-in cannot be in the future.")
+    return when
+
+
+@garmin_tool("Log a weigh-in", annotations=ADDS_DATA)
+def add_weigh_in(
+    weight_kg: Annotated[float, Field(gt=20, lt=400, description="Body weight in kilograms (convert from lbs first).")],
+    date_str: Annotated[str | None, Field(description="Date as YYYY-MM-DD. Defaults to today.")] = None,
+    time: Annotated[str | None, Field(description="Local time as HH:MM. Defaults to now today, 08:00 on an earlier date.")] = None,
+    body_fat_pct: Annotated[float | None, Field(gt=1, lt=75, description="Body fat in percent.")] = None,
+    body_water_pct: Annotated[float | None, Field(gt=20, lt=80, description="Body water in percent.")] = None,
+    muscle_mass_kg: Annotated[float | None, Field(gt=5, lt=200, description="Muscle mass in kilograms.")] = None,
+    bone_mass_kg: Annotated[float | None, Field(gt=0.5, lt=15, description="Bone mass in kilograms.")] = None,
+    bmi: Annotated[float | None, Field(gt=10, lt=80, description="Body mass index.")] = None,
+    visceral_fat_rating: Annotated[int | None, Field(ge=1, le=59, description="Visceral fat rating from a body composition scale.")] = None,
+    metabolic_age: Annotated[int | None, Field(ge=10, le=100, description="Metabolic age from a body composition scale.")] = None,
+) -> dict[str, Any]:
+    """Log a weigh-in in Garmin Connect, optionally with body composition from a
+    scale. This adds data to the user's account: only call it when the user gives
+    a weight to record. Returns the weigh-ins Garmin now has for that day."""
+    api = _garmin()
+    when = _weigh_in_time(api, date_str, time)
+    composition = {
+        "percent_fat": body_fat_pct, "percent_hydration": body_water_pct, "muscle_mass": muscle_mass_kg,
+        "bone_mass": bone_mass_kg, "bmi": bmi, "visceral_fat_rating": visceral_fat_rating,
+        "metabolic_age": metabolic_age,
+    }
+    stamp = when.replace(tzinfo=None).isoformat(timespec="seconds")  # local time; the library adds the zone
+    if any(v is not None for v in composition.values()):
+        # Body composition can only be sent as a FIT file, which Garmin processes in the background.
+        api.add_body_composition(stamp, weight=weight_kg, **{k: v for k, v in composition.items() if v is not None})
+        note = "Sent as a scale reading (FIT file); it can take a minute before it shows up in Garmin Connect."
+    else:
+        api.add_weigh_in(weight=weight_kg, unitKey="kg", timestamp=stamp)
+        note = None
+    day = when.date().isoformat()
+    return _clean({"logged": {"date": day, "time": when.strftime("%H:%M"), "weight_kg": weight_kg},
+                   "note": note, "weigh_ins_that_day": _day_weigh_ins(api, day)})
+
+
+@garmin_tool("Delete a weigh-in", annotations=CHANGES_DATA)
+def delete_weigh_in(
+    date_str: Annotated[str, Field(description="Date of the weigh-in, YYYY-MM-DD.")],
+    weigh_in_id: Annotated[int | None, Field(description="Which weigh-in, when the day has more than one (weigh_in_id from add_weigh_in or get_wellness_trend).")] = None,
+) -> dict[str, Any]:
+    """Delete one weigh-in, for example one logged with the wrong weight. Only call
+    it when the user asks to remove a weigh-in."""
+    api = _garmin()
+    day = _parse_day(date_str).isoformat()
+    entries = _day_weigh_ins(api, day)
+    if not entries:
+        raise ValueError(f"There are no weigh-ins on {day}.")
+    if weigh_in_id is None:
+        if len(entries) > 1:
+            raise ValueError(f"{day} has {len(entries)} weigh-ins; say which with weigh_in_id: "
+                             + json.dumps(entries, ensure_ascii=False))
+        target = entries[0]
+    else:
+        target = next((e for e in entries if e.get("weigh_in_id") == weigh_in_id), None)
+        if target is None:
+            raise ValueError(f"No weigh-in {weigh_in_id} on {day}: " + json.dumps(entries, ensure_ascii=False))
+    api.delete_weigh_in(str(target["weigh_in_id"]), day)
+    return {"deleted": target, "weigh_ins_left_that_day": _day_weigh_ins(api, day)}
+
+
+HR_METHODS = {"HR_MAX": "max_hr", "HR_RESERVE": "heart rate reserve", "LACTATE_THRESHOLD": "lactate_threshold_hr"}
+
+
+def _hr_zone(z: dict) -> dict:
+    floors = [z.get(f"zone{i}Floor") for i in range(1, 6)]
+    top = z.get("maxHeartRateUsed")
+    return _clean({
+        "sport": z.get("sport"),
+        "method": z.get("trainingMethod"),
+        "max_hr": top,
+        "resting_hr": z.get("restingHeartRateUsed"),
+        "resting_hr_auto_update": z.get("restingHrAutoUpdateUsed"),
+        "lactate_threshold_hr": z.get("lactateThresholdHeartRateUsed"),
+        "zones": [
+            {"zone": i + 1, "from_bpm": f, "to_bpm": (floors[i + 1] - 1) if i < 4 and _num(floors[i + 1]) else top}
+            for i, f in enumerate(floors) if _num(f)
+        ],
+    })
+
+
+def _zone_fractions(z: dict) -> list[float] | None:
+    """Where each zone floor sits on the method's scale, so the zones can follow a new max/resting/threshold HR."""
+    floors = [z.get(f"zone{i}Floor") for i in range(1, 6)]
+    top, rest, lt = z.get("maxHeartRateUsed"), z.get("restingHeartRateUsed"), z.get("lactateThresholdHeartRateUsed")
+    if not all(_num(f) for f in floors):
+        return None
+    method = z.get("trainingMethod")
+    if method == "HR_MAX" and _num(top) and top:
+        return [f / top for f in floors]
+    if method == "HR_RESERVE" and _num(top) and _num(rest) and top > rest:
+        return [(f - rest) / (top - rest) for f in floors]
+    if method == "LACTATE_THRESHOLD" and _num(lt) and lt:
+        return [f / lt for f in floors]
+    return None
+
+
+def _floors_from_fractions(z: dict, fractions: list[float]) -> list[int]:
+    top, rest, lt = z["maxHeartRateUsed"], z.get("restingHeartRateUsed"), z.get("lactateThresholdHeartRateUsed")
+    method = z["trainingMethod"]
+    if method == "HR_MAX":
+        return [round(f * top) for f in fractions]
+    if method == "HR_RESERVE":
+        return [round(rest + f * (top - rest)) for f in fractions]
+    return [round(f * lt) for f in fractions]
+
+
+@garmin_tool("Heart rate zones")
+def get_heart_rate_zones() -> dict[str, Any]:
+    """The user's heart rate zones per sport (DEFAULT applies to every sport without
+    its own zones), with max, resting and lactate threshold heart rate and the
+    method the zones are based on."""
+    return {"sports": [_hr_zone(z) for z in _garmin().get_heart_rate_zones_v2() or []]}
+
+
+@garmin_tool("Change heart rate zones", annotations=CHANGES_DATA)
+def set_heart_rate_zones(
+    sport: Annotated[str, Field(description="Which zone set: DEFAULT (all sports without their own), or a sport from get_heart_rate_zones such as RUNNING or CYCLING.")] = "DEFAULT",
+    zone_floors: Annotated[list[int] | None, Field(min_length=5, max_length=5, description="Lowest bpm of zones 1-5, ascending, e.g. [110, 144, 164, 174, 184].")] = None,
+    max_hr: Annotated[int | None, Field(ge=120, le=240, description="Max heart rate in bpm.")] = None,
+    resting_hr: Annotated[int | None, Field(ge=25, le=110, description="Resting heart rate in bpm (turns off Garmin's automatic update of it).")] = None,
+    lactate_threshold_hr: Annotated[int | None, Field(ge=100, le=220, description="Lactate threshold heart rate in bpm.")] = None,
+    method: Annotated[Literal["HR_MAX", "HR_RESERVE", "LACTATE_THRESHOLD"] | None, Field(description="What the zones are based on: % of max HR, % of heart rate reserve, or % of lactate threshold HR.")] = None,
+) -> dict[str, Any]:
+    """Change the user's heart rate zones in Garmin Connect. Only call it when the
+    user asks to change their zones, and check the current ones with
+    get_heart_rate_zones first. Give zone_floors to set the zones exactly; if only
+    max/resting/threshold heart rate changes, the zones keep their percentages and
+    move with it. The watch picks the change up at its next sync."""
+    if all(v is None for v in (zone_floors, max_hr, resting_hr, lactate_threshold_hr, method)):
+        raise ValueError("Nothing to change: give zone_floors, max_hr, resting_hr, lactate_threshold_hr or method.")
+    api = _garmin()
+    current = api.get_heart_rate_zones_v2() or []
+    sport = sport.strip().upper()
+    old = next((z for z in current if z.get("sport") == sport), None)
+    if old is None:
+        base = next((z for z in current if z.get("sport") == "DEFAULT"), None)
+        if base is None:
+            raise ValueError(f"No zones for {sport}; Garmin has: {', '.join(str(z.get('sport')) for z in current)}.")
+        old = {**base, "sport": sport}  # a sport with its own zones, starting from the default set
+    new = dict(old)
+    if method:
+        new["trainingMethod"] = method
+    if max_hr is not None:
+        new["maxHeartRateUsed"] = max_hr
+    if resting_hr is not None:
+        new["restingHeartRateUsed"] = resting_hr
+        new["restingHrAutoUpdateUsed"] = False
+    if lactate_threshold_hr is not None:
+        new["lactateThresholdHeartRateUsed"] = lactate_threshold_hr
+
+    rescaled = False
+    if zone_floors is not None:
+        floors = list(zone_floors)
+    else:
+        floors = [old.get(f"zone{i}Floor") for i in range(1, 6)]
+        fractions = _zone_fractions(old)
+        if fractions and new["trainingMethod"] == old.get("trainingMethod"):
+            moved = _floors_from_fractions(new, fractions)
+            rescaled = moved != floors
+            floors = moved
+    if not all(_num(f) for f in floors) or any(b <= a for a, b in zip(floors, floors[1:])):
+        raise ValueError(f"Zone floors must be five rising bpm values, got {floors}.")
+    top = new.get("maxHeartRateUsed")
+    if _num(top) and floors[-1] >= top:
+        raise ValueError(f"Zone 5 must start below max HR ({top}), got {floors[-1]}.")
+    if new.get("trainingMethod") == "LACTATE_THRESHOLD" and not _num(new.get("lactateThresholdHeartRateUsed")):
+        raise ValueError("LACTATE_THRESHOLD zones need lactate_threshold_hr.")
+    for i, f in enumerate(floors, start=1):
+        new[f"zone{i}Floor"] = f
+    new["changeState"] = "CHANGED"
+
+    api.update_heart_rate_zones([new])
+    saved = next((z for z in api.get_heart_rate_zones_v2() or [] if z.get("sport") == sport), None)
+    return _clean({
+        "before": _hr_zone(old),
+        "after": _hr_zone(saved) if saved else None,
+        "note": "Zones moved with the new heart rate, keeping their percentages." if rescaled else None,
+    })
 
 
 if __name__ == "__main__":
